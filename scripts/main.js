@@ -1,13 +1,18 @@
-const ITEM_NAME = "balanco tita";
 const PUSH_DISTANCE_FEET = 10;
 
-function normalizeName(value) {
+function normalizeText(value) {
   if (typeof value !== "string") return "";
 
   return value
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
+}
+
+function matchesBalancoTita(text) {
+  const norm = normalizeText(text);
+  // Aceita "Balanço Titã", "Balanço do Titã", "Balanço Titânico", "balanco-tita", etc.
+  return norm.includes("balanco") && norm.includes("tita");
 }
 
 function getSnappedTopLeft(x, y) {
@@ -42,7 +47,6 @@ async function pushTarget(attackerToken, targetToken) {
   const length = Math.hypot(dx, dy);
   if (length === 0) return;
 
-  // Converte a direção para passos discretos de grid (-1, 0 ou 1 em X e Y)
   const angle = Math.atan2(dy, dx);
   const stepDirX = Math.round(Math.cos(angle));
   const stepDirY = Math.round(Math.sin(angle));
@@ -57,7 +61,6 @@ async function pushTarget(attackerToken, targetToken) {
     const proposedY = currentY + stepDirY * gridSize;
     const snapped = getSnappedTopLeft(proposedX, proposedY);
 
-    // Impede sair das bordas da cena
     if (
       snapped.x < 0 ||
       snapped.y < 0 ||
@@ -67,7 +70,6 @@ async function pushTarget(attackerToken, targetToken) {
       break;
     }
 
-    // Testa colisão usando o centro real do token (inclusive criaturas 2x2+)
     const currentCenter = {
       x: currentX + targetWidthPx / 2,
       y: currentY + targetHeightPx / 2
@@ -90,27 +92,69 @@ async function pushTarget(attackerToken, targetToken) {
   }
 }
 
+function resolveTargetToken(message, context) {
+  // 1. Alvo direto na mensagem
+  if (message.target?.token?.object) return message.target.token.object;
+
+  // 2. Alvo salvo nas flags de contexto do PF2e (UUID)
+  const targetUuid = context?.target?.token;
+  if (targetUuid && typeof fromUuidSync === "function") {
+    const tokenDoc = fromUuidSync(targetUuid);
+    if (tokenDoc?.object) return tokenDoc.object;
+  }
+
+  // 3. Fallback: alvo selecionado atualmente no mapa
+  return Array.from(game.user.targets)[0] ?? null;
+}
+
 Hooks.on("createChatMessage", (message) => {
   if (!game.user.isGM) return;
 
-  const context = message.flags?.pf2e?.context;
+  const pf2eFlags = message.flags?.pf2e;
+  const context = pf2eFlags?.context;
   if (context?.type !== "attack-roll") return;
+
+  // Busca o nome do item de origem se houver UUID
+  let originName = "";
+  const originUuid = pf2eFlags?.origin?.uuid;
+  if (originUuid && typeof fromUuidSync === "function") {
+    originName = fromUuidSync(originUuid)?.name ?? "";
+  }
+
+  // Junta todas as fontes possíveis onde o nome ou slug pode aparecer
+  const rollOptions = Array.isArray(context.options) ? context.options : [];
+  const textSources = [
+    message.item?.name,
+    originName,
+    context.title,
+    message.flavor,
+    ...rollOptions
+  ];
+
+  const isBalancoTita = textSources.some(matchesBalancoTita);
+
+  // Log de diagnóstico no console (F12) para você acompanhar
+  console.log("[PF2e Balanço Titã] Ataque detectado:", {
+    item: message.item?.name,
+    originName,
+    title: context.title,
+    outcome: context.outcome,
+    isBalancoTita
+  });
+
+  if (!isBalancoTita) return;
   if (!["success", "criticalSuccess"].includes(context.outcome)) return;
 
-  // Verifica o nome no item, no título do contexto ou no texto da mensagem
-  const candidates = [
-    message.item?.name,
-    context.title,
-    message.flavor
-  ].map(normalizeName);
-
-  if (!candidates.some((text) => text.includes(ITEM_NAME))) return;
-
   const attackerToken = message.token?.object;
-  const targetToken =
-    message.target?.token?.object ?? Array.from(game.user.targets)[0];
+  const targetToken = resolveTargetToken(message, context);
 
-  if (!attackerToken || !targetToken) return;
+  if (!attackerToken || !targetToken) {
+    console.warn("[PF2e Balanço Titã] Atacante ou alvo não encontrado no mapa.", {
+      attackerToken,
+      targetToken
+    });
+    return;
+  }
 
   void pushTarget(attackerToken, targetToken);
 });
